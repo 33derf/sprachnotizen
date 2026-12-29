@@ -18,7 +18,11 @@
   ul { list-style: none; margin: 0; padding: 0; }
   li { background: #1f2f52; border-radius: .8rem; padding: .8rem; margin-bottom: .7rem; }
   li div { display: flex; justify-content: space-between; align-items: center; margin-bottom: .4rem; }
-  audio { width: 100%; }
+  audio, img { width: 100%; }
+  img { display: block; border-radius: .5rem; }
+  nav { display: flex; gap: .6rem; margin-bottom: 1rem; }
+  nav button { flex: 1; }
+  nav [aria-pressed=true] { background: #fca311; color: #14213d; font-weight: 700; }
   button { font: inherit; color: inherit; border: 0; border-radius: .8rem; background: #2d416e; padding: .7rem 1rem; min-height: 44px; }
   button:disabled { opacity: .5; }
   button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
@@ -31,7 +35,12 @@
 </head>
 <body>
 <h1>Sprachnotizen</h1>
+<nav>
+  <button id="tabAudio" aria-pressed="true">Aufnahme</button>
+  <button id="tabImage" aria-pressed="false">Bilder</button>
+</nav>
 <ul id="list"></ul>
+<input id="pick" type="file" accept="image/*" multiple hidden>
 <footer>
   <p id="status" role="status"></p>
   <button id="rec">Sprechen</button>
@@ -43,7 +52,8 @@
 <script>
 const $ = id => document.getElementById(id);
 const say = text => { $('status').textContent = text; };
-let notes = [], recorder, timer;
+let notes = [], recorder, timer, images = false;
+const isImage = n => n.type.startsWith('image/');
 
 const db = new Promise((ok, fail) => {
   const r = indexedDB.open('sprachnotizen', 1);
@@ -63,29 +73,29 @@ async function store(work) {
 const two = n => String(n).padStart(2, '0');
 function stamp(ms) {
   const d = new Date(ms);
-  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}`;
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}-${String(d.getMilliseconds()).padStart(3, '0')}`;
 }
-const ending = type => type.includes('mp4') ? 'm4a' : type.includes('webm') ? 'webm' : 'ogg';
+const ending = type => type === 'image/jpeg' ? 'jpg' : type.includes('mp4') ? 'm4a' : type.includes('webm') ? 'webm' : 'ogg';
 
 async function refresh() {
   notes = await store(s => s.getAll());
-  $('list').querySelectorAll('audio').forEach(a => URL.revokeObjectURL(a.src));
-  $('list').replaceChildren(...notes.toReversed().map(n => {
+  $('list').querySelectorAll('audio, img').forEach(m => URL.revokeObjectURL(m.src));
+  $('list').replaceChildren(...notes.filter(n => isImage(n) === images).toReversed().map(n => {
     const li = document.createElement('li'), head = document.createElement('div');
-    const label = document.createElement('span'), del = document.createElement('button'), audio = document.createElement('audio');
+    const label = document.createElement('span'), del = document.createElement('button'), media = document.createElement(images ? 'img' : 'audio');
     const when = new Date(n.id).toLocaleString('de-DE', { weekday: 'short', day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
     label.textContent = when + (n.shared ? ' · geteilt' : '');
     del.textContent = 'Löschen';
-    del.setAttribute('aria-label', `Notiz ${when} löschen`);
+    del.setAttribute('aria-label', `${images ? 'Bild' : 'Notiz'} ${when} löschen`);
     del.onclick = async () => {
-      if (!confirm('Diese Notiz löschen?')) return;
+      if (!confirm(isImage(n) ? 'Dieses Bild löschen?' : 'Diese Notiz löschen?')) return;
       await store(s => s.delete(n.id));
       refresh();
     };
-    audio.controls = true;
-    audio.src = URL.createObjectURL(new Blob([n.data], { type: n.type }));
+    if (images) media.alt = `Bild ${when}`; else media.controls = true;
+    media.src = URL.createObjectURL(new Blob([n.data], { type: n.type }));
     head.append(label, del);
-    li.append(head, audio);
+    li.append(head, media);
     return li;
   }));
   const fresh = notes.filter(n => !n.shared).length;
@@ -94,8 +104,10 @@ async function refresh() {
   $('clear').disabled = fresh === notes.length;
 }
 
+const lockTabs = on => { $('tabAudio').disabled = $('tabImage').disabled = on; };
 async function start() {
   $('rec').disabled = true;
+  lockTabs(true);
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     const lock = await navigator.wakeLock?.request('screen').catch(() => null);
@@ -110,6 +122,7 @@ async function start() {
       lock?.release();
       $('rec').textContent = 'Sprechen';
       $('rec').classList.remove('on');
+      lockTabs(false);
       try {
         const data = await new Blob(parts).arrayBuffer();
         await store(s => s.add({ id, type, data, shared: false }));
@@ -124,11 +137,60 @@ async function start() {
     tick();
     timer = setInterval(tick, 1000);
   } catch (e) {
+    lockTabs(false);
     say(e.name === 'NotAllowedError' ? 'Bitte das Mikrofon erlauben.' : 'Aufnahme geht nicht: ' + e.message);
   }
   $('rec').disabled = false;
 }
-$('rec').onclick = () => recorder ? recorder.stop() : start();
+$('rec').onclick = () => images ? $('pick').click() : recorder ? recorder.stop() : start();
+
+function show(wantImages) {
+  images = wantImages;
+  $('tabAudio').setAttribute('aria-pressed', !images);
+  $('tabImage').setAttribute('aria-pressed', images);
+  $('rec').textContent = images ? 'Foto' : 'Sprechen';
+  say('');
+  refresh();
+}
+$('tabAudio').onclick = () => show(false);
+$('tabImage').onclick = () => show(true);
+
+// Verkleinert, sonst wird die ZIP mit wenigen Fotos zu groß für eine Mail.
+async function shrink(file) {
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  try {
+    await img.decode();
+    const scale = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(img.naturalWidth * scale);
+    canvas.height = Math.round(img.naturalHeight * scale);
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(ok => canvas.toBlob(ok, 'image/jpeg', 0.85));
+    if (!blob) throw new Error('Bild nicht lesbar');
+    return blob.arrayBuffer();
+  } finally { URL.revokeObjectURL(img.src); }
+}
+$('pick').onchange = async () => {
+  const files = [...$('pick').files];
+  $('pick').value = '';
+  $('rec').disabled = true;
+  lockTabs(true);
+  let saved = 0, error, id = 0;
+  for (const file of files) {
+    say(`Speichere ${saved + 1} von ${files.length}`);
+    try {
+      const data = await shrink(file);
+      id = Math.max(Date.now(), id + 1);
+      await store(s => s.add({ id, type: 'image/jpeg', data, shared: false }));
+      saved++;
+    } catch (e) { error = e; }
+  }
+  $('rec').disabled = false;
+  lockTabs(false);
+  say(error ? `${files.length - saved} nicht gespeichert: ${error.message}` : 'Gespeichert');
+  refresh();
+};
 // Das Handy kappt das Mikrofon im Hintergrund, deshalb vorher sichern.
 document.addEventListener('visibilitychange', () => { if (document.hidden) recorder?.stop(); });
 
@@ -178,7 +240,7 @@ $('share').onclick = async () => {
   } catch (e) { say(e.name === 'AbortError' ? 'Teilen abgebrochen' : 'Teilen geht nicht: ' + e.message); }
 };
 $('clear').onclick = async () => {
-  if (!confirm('Alle geteilten Notizen löschen? Ist die Datei gut angekommen?')) return;
+  if (!confirm('Alle geteilten Notizen und Bilder löschen? Ist die Datei gut angekommen?')) return;
   await store(s => { notes.filter(n => n.shared).forEach(n => s.delete(n.id)); });
   refresh();
 };
