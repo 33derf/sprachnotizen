@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Notizen">
+<meta name="theme-color" content="#14213d">
+<title>Sprachnotizen</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 34rem; min-height: 100dvh; background: #14213d; color: #f4f1ea; font: 1.05rem/1.4 system-ui, sans-serif;
+    padding: calc(env(safe-area-inset-top) + 1rem) 1rem calc(env(safe-area-inset-bottom) + 13rem); }
+  h1 { font-size: 1.5rem; margin: 0 0 1rem; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { background: #1f2f52; border-radius: .8rem; padding: .8rem; margin-bottom: .7rem; }
+  li div { display: flex; justify-content: space-between; align-items: center; margin-bottom: .4rem; }
+  audio { width: 100%; }
+  button { font: inherit; color: inherit; border: 0; border-radius: .8rem; background: #2d416e; padding: .7rem 1rem; min-height: 44px; }
+  button:disabled { opacity: .5; }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  footer { position: fixed; inset: auto 0 0; background: #0e182e; text-align: center; padding: .8rem 1rem calc(env(safe-area-inset-bottom) + .8rem); }
+  #rec { width: 5.5rem; height: 5.5rem; border-radius: 50%; background: #fca311; color: #14213d; font-weight: 700; padding: 0; }
+  #rec.on { background: #d62828; color: #fff; }
+  #status { margin: 0 0 .5rem; min-height: 1.5rem; }
+  .row { display: flex; gap: .6rem; justify-content: center; margin-top: .7rem; }
+</style>
+</head>
+<body>
+<h1>Sprachnotizen</h1>
+<ul id="list"></ul>
+<footer>
+  <p id="status" role="status"></p>
+  <button id="rec">Sprechen</button>
+  <div class="row">
+    <button id="share"></button>
+    <button id="clear">Geteilte löschen</button>
+  </div>
+</footer>
+<script>
+const $ = id => document.getElementById(id);
+const say = text => { $('status').textContent = text; };
+let notes = [], recorder, timer;
+
+const db = new Promise((ok, fail) => {
+  const r = indexedDB.open('sprachnotizen', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('notes', { keyPath: 'id' });
+  r.onsuccess = () => ok(r.result);
+  r.onerror = () => fail(r.error);
+});
+async function store(work) {
+  const tx = (await db).transaction('notes', 'readwrite');
+  const req = work(tx.objectStore('notes'));
+  return new Promise((ok, fail) => {
+    tx.oncomplete = () => ok(req?.result);
+    tx.onerror = tx.onabort = () => fail(tx.error);
+  });
+}
+
+const two = n => String(n).padStart(2, '0');
+function stamp(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}`;
+}
+const ending = type => type.includes('mp4') ? 'm4a' : type.includes('webm') ? 'webm' : 'ogg';
+
+async function refresh() {
+  notes = await store(s => s.getAll());
+  $('list').querySelectorAll('audio').forEach(a => URL.revokeObjectURL(a.src));
+  $('list').replaceChildren(...notes.toReversed().map(n => {
+    const li = document.createElement('li'), head = document.createElement('div');
+    const label = document.createElement('span'), del = document.createElement('button'), audio = document.createElement('audio');
+    const when = new Date(n.id).toLocaleString('de-DE', { weekday: 'short', day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
+    label.textContent = when + (n.shared ? ' · geteilt' : '');
+    del.textContent = 'Löschen';
+    del.setAttribute('aria-label', `Notiz ${when} löschen`);
+    del.onclick = async () => {
+      if (!confirm('Diese Notiz löschen?')) return;
+      await store(s => s.delete(n.id));
+      refresh();
+    };
+    audio.controls = true;
+    audio.src = URL.createObjectURL(new Blob([n.data], { type: n.type }));
+    head.append(label, del);
+    li.append(head, audio);
+    return li;
+  }));
+  const fresh = notes.filter(n => !n.shared).length;
+  $('share').textContent = fresh || !notes.length ? `${fresh} neue teilen` : 'Alle nochmal teilen';
+  $('share').disabled = !notes.length;
+  $('clear').disabled = fresh === notes.length;
+}
+
+async function start() {
+  $('rec').disabled = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const lock = await navigator.wakeLock?.request('screen').catch(() => null);
+    const id = Date.now(), parts = [];
+    recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = e => parts.push(e.data);
+    recorder.onstop = async () => {
+      const type = recorder.mimeType;
+      recorder = null;
+      clearInterval(timer);
+      stream.getTracks().forEach(t => t.stop());
+      lock?.release();
+      $('rec').textContent = 'Sprechen';
+      $('rec').classList.remove('on');
+      try {
+        const data = await new Blob(parts).arrayBuffer();
+        await store(s => s.add({ id, type, data, shared: false }));
+        say('Gespeichert');
+        await refresh();
+      } catch (e) { say('Nicht gespeichert: ' + e.message); }
+    };
+    recorder.start();
+    $('rec').textContent = 'Stopp';
+    $('rec').classList.add('on');
+    const tick = () => { const s = Math.floor((Date.now() - id) / 1000); say(`Aufnahme ${Math.floor(s / 60)}:${two(s % 60)}`); };
+    tick();
+    timer = setInterval(tick, 1000);
+  } catch (e) {
+    say(e.name === 'NotAllowedError' ? 'Bitte das Mikrofon erlauben.' : 'Aufnahme geht nicht: ' + e.message);
+  }
+  $('rec').disabled = false;
+}
+$('rec').onclick = () => recorder ? recorder.stop() : start();
+// Das Handy kappt das Mikrofon im Hintergrund, deshalb vorher sichern.
+document.addEventListener('visibilitychange', () => { if (document.hidden) recorder?.stop(); });
+
+function crc32(bytes) {
+  let c = ~0;
+  for (const b of bytes) { c ^= b; for (let k = 0; k < 8; k++) c = c >>> 1 ^ (c & 1 ? 0xEDB88320 : 0); }
+  return ~c >>> 0;
+}
+// Unkomprimiertes ZIP. Bleibt synchron, sonst verweigert das iPhone das Teilen-Menü.
+function zip(files) {
+  const body = [], index = [];
+  let offset = 0, indexSize = 0;
+  const pack = fields => {
+    const v = new DataView(new ArrayBuffer(fields.reduce((n, f) => n + f[0], 0)));
+    let p = 0;
+    for (const [size, value] of fields) { size === 4 ? v.setUint32(p, value, true) : v.setUint16(p, value, true); p += size; }
+    return v.buffer;
+  };
+  for (const f of files) {
+    const name = new TextEncoder().encode(f.name), size = f.data.byteLength;
+    const common = [[2, 20], [2, 0], [2, 0], [2, 0], [2, 0x21], [4, crc32(new Uint8Array(f.data))], [4, size], [4, size], [2, name.length], [2, 0]];
+    body.push(pack([[4, 0x04034b50], ...common]), name, f.data);
+    index.push(pack([[4, 0x02014b50], [2, 20], ...common, [2, 0], [2, 0], [2, 0], [4, 0], [4, offset]]), name);
+    offset += 30 + name.length + size;
+    indexSize += 46 + name.length;
+  }
+  const end = pack([[4, 0x06054b50], [2, 0], [2, 0], [2, files.length], [2, files.length], [4, indexSize], [4, offset], [2, 0]]);
+  return new Blob([...body, ...index, end], { type: 'application/zip' });
+}
+
+$('share').onclick = async () => {
+  const fresh = notes.filter(n => !n.shared), chosen = fresh.length ? fresh : notes;
+  const blob = zip(chosen.map(n => ({ name: `${stamp(n.id)}.${ending(n.type)}`, data: n.data })));
+  const file = new File([blob], `Sprachnotizen_${stamp(Date.now())}.zip`, { type: blob.type });
+  try {
+    if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file] });
+    else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(file);
+      a.download = file.name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    }
+    await store(s => { chosen.forEach(n => s.put({ ...n, shared: true })); });
+    say('Datei geteilt');
+    refresh();
+  } catch (e) { say(e.name === 'AbortError' ? 'Teilen abgebrochen' : 'Teilen geht nicht: ' + e.message); }
+};
+$('clear').onclick = async () => {
+  if (!confirm('Alle geteilten Notizen löschen? Ist die Datei gut angekommen?')) return;
+  await store(s => { notes.filter(n => n.shared).forEach(n => s.delete(n.id)); });
+  refresh();
+};
+
+navigator.storage?.persist?.();
+navigator.serviceWorker?.register('sw.js');
+refresh().catch(e => say('Speicher geht nicht: ' + e.message));
+</script>
+</body>
+</html>
