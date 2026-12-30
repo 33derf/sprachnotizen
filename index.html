@@ -19,9 +19,10 @@
   li { background: #1f2f52; border-radius: .8rem; padding: .8rem; margin-bottom: .7rem; }
   li div { display: flex; justify-content: space-between; align-items: center; margin-bottom: .4rem; }
   audio, img { width: 100%; }
+  li a { color: #fca311; overflow-wrap: anywhere; }
   img { display: block; border-radius: .5rem; }
   nav { display: flex; gap: .6rem; margin-bottom: 1rem; }
-  nav button { flex: 1; }
+  nav button { flex: 1; padding-inline: .3rem; }
   nav [aria-pressed=true] { background: #fca311; color: #14213d; font-weight: 700; }
   button { font: inherit; color: inherit; border: 0; border-radius: .8rem; background: #2d416e; padding: .7rem 1rem; min-height: 44px; }
   button:disabled { opacity: .5; }
@@ -36,8 +37,9 @@
 <body>
 <h1>Sprachnotizen</h1>
 <nav>
-  <button id="tabAudio" aria-pressed="true">Aufnahme</button>
-  <button id="tabImage" aria-pressed="false">Bilder</button>
+  <button data-tab="audio" aria-pressed="true">Aufnahme</button>
+  <button data-tab="image" aria-pressed="false">Bilder</button>
+  <button data-tab="text" aria-pressed="false">Links</button>
 </nav>
 <ul id="list"></ul>
 <input id="pick" type="file" accept="image/*" multiple hidden>
@@ -52,8 +54,10 @@
 <script>
 const $ = id => document.getElementById(id);
 const say = text => { $('status').textContent = text; };
-let notes = [], recorder, timer, images = false;
-const isImage = n => n.type.startsWith('image/');
+let notes = [], recorder, timer, tab = 'audio';
+const kind = n => n.type.split('/')[0];
+const tabs = document.querySelectorAll('nav button');
+const words = { audio: { rec: 'Sprechen', one: 'Notiz', tag: 'audio' }, image: { rec: 'Foto', one: 'Bild', tag: 'img' }, text: { rec: 'Einfügen', one: 'Link', tag: 'a' } };
 
 const db = new Promise((ok, fail) => {
   const r = indexedDB.open('sprachnotizen', 1);
@@ -75,25 +79,31 @@ function stamp(ms) {
   const d = new Date(ms);
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}_${two(d.getHours())}-${two(d.getMinutes())}-${two(d.getSeconds())}-${String(d.getMilliseconds()).padStart(3, '0')}`;
 }
-const ending = type => type === 'image/jpeg' ? 'jpg' : type.includes('mp4') ? 'm4a' : type.includes('webm') ? 'webm' : 'ogg';
+const ending = type => type === 'image/jpeg' ? 'jpg' : type === 'text/plain' ? 'txt' : type.includes('mp4') ? 'm4a' : type.includes('webm') ? 'webm' : 'ogg';
 
 async function refresh() {
   notes = await store(s => s.getAll());
   $('list').querySelectorAll('audio, img').forEach(m => URL.revokeObjectURL(m.src));
-  $('list').replaceChildren(...notes.filter(n => isImage(n) === images).toReversed().map(n => {
+  $('list').replaceChildren(...notes.filter(n => kind(n) === tab).toReversed().map(n => {
     const li = document.createElement('li'), head = document.createElement('div');
-    const label = document.createElement('span'), del = document.createElement('button'), media = document.createElement(images ? 'img' : 'audio');
+    const label = document.createElement('span'), del = document.createElement('button'), media = document.createElement(words[tab].tag);
     const when = new Date(n.id).toLocaleString('de-DE', { weekday: 'short', day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' });
     label.textContent = when + (n.shared ? ' · geteilt' : '');
     del.textContent = 'Löschen';
-    del.setAttribute('aria-label', `${images ? 'Bild' : 'Notiz'} ${when} löschen`);
+    del.setAttribute('aria-label', `${words[tab].one} ${when} löschen`);
     del.onclick = async () => {
-      if (!confirm(isImage(n) ? 'Dieses Bild löschen?' : 'Diese Notiz löschen?')) return;
+      if (!confirm(`${words[kind(n)].one} ${when} löschen?`)) return;
       await store(s => s.delete(n.id));
       refresh();
     };
-    if (images) media.alt = `Bild ${when}`; else media.controls = true;
-    media.src = URL.createObjectURL(new Blob([n.data], { type: n.type }));
+    if (tab === 'text') {
+      media.href = media.textContent = new TextDecoder().decode(n.data);
+      media.target = '_blank';
+      media.rel = 'noopener';
+    } else {
+      if (tab === 'image') media.alt = `Bild ${when}`; else media.controls = true;
+      media.src = URL.createObjectURL(new Blob([n.data], { type: n.type }));
+    }
     head.append(label, del);
     li.append(head, media);
     return li;
@@ -104,7 +114,7 @@ async function refresh() {
   $('clear').disabled = fresh === notes.length;
 }
 
-const lockTabs = on => { $('tabAudio').disabled = $('tabImage').disabled = on; };
+const lockTabs = on => tabs.forEach(t => { t.disabled = on; });
 async function start() {
   $('rec').disabled = true;
   lockTabs(true);
@@ -142,18 +152,28 @@ async function start() {
   }
   $('rec').disabled = false;
 }
-$('rec').onclick = () => images ? $('pick').click() : recorder ? recorder.stop() : start();
+$('rec').onclick = () => tab === 'image' ? $('pick').click() : tab === 'text' ? addLink() : recorder ? recorder.stop() : start();
 
-function show(wantImages) {
-  images = wantImages;
-  $('tabAudio').setAttribute('aria-pressed', !images);
-  $('tabImage').setAttribute('aria-pressed', images);
-  $('rec').textContent = images ? 'Foto' : 'Sprechen';
+tabs.forEach(t => t.onclick = () => {
+  tab = t.dataset.tab;
+  tabs.forEach(o => o.setAttribute('aria-pressed', o === t));
+  $('rec').textContent = words[tab].rec;
   say('');
   refresh();
+});
+
+const findLink = text => text?.match(/https?:\/\/\S+/i)?.[0];
+async function addLink() {
+  let link;
+  try { link = findLink(await navigator.clipboard.readText()); } catch { /* nicht erlaubt: von Hand einfügen */ }
+  link ??= findLink(prompt('Link hier einfügen:'));
+  if (!link) return say('Kein Link gefunden');
+  try {
+    await store(s => s.add({ id: Date.now(), type: 'text/plain', data: new TextEncoder().encode(link).buffer, shared: false }));
+    say('Gespeichert');
+    refresh();
+  } catch (e) { say('Nicht gespeichert: ' + e.message); }
 }
-$('tabAudio').onclick = () => show(false);
-$('tabImage').onclick = () => show(true);
 
 // Verkleinert, sonst wird die ZIP mit wenigen Fotos zu groß für eine Mail.
 async function shrink(file) {
@@ -240,7 +260,7 @@ $('share').onclick = async () => {
   } catch (e) { say(e.name === 'AbortError' ? 'Teilen abgebrochen' : 'Teilen geht nicht: ' + e.message); }
 };
 $('clear').onclick = async () => {
-  if (!confirm('Alle geteilten Notizen und Bilder löschen? Ist die Datei gut angekommen?')) return;
+  if (!confirm('Alle geteilten Notizen, Bilder und Links löschen? Ist die Datei gut angekommen?')) return;
   await store(s => { notes.filter(n => n.shared).forEach(n => s.delete(n.id)); });
   refresh();
 };
